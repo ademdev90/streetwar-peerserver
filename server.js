@@ -1285,28 +1285,45 @@ io.on('connection', (socket) => {
         if (typeof cb === 'function') cb({ entries });
     });
 
+    function getChampionshipSnapshotPayload() {
+        return {
+            seasonYear: championshipData.seasonYear,
+            championName: championshipData.championName,
+            registeredCount: championshipData.registeredPlayers.length,
+            maxPlayers: TOURNAMENT_MAX_PLAYERS,
+            stage: championshipData.stage,
+            registeredPlayers: championshipData.registeredPlayers.map(p => ({
+                id: p.id || p.uid,
+                name: p.name || 'Player',
+                country: p.country || 'INTL',
+                confirmed: !!p.confirmed,
+                lastCheckInAt: p.lastCheckInAt || 0
+            })),
+            bracket: buildTournamentBracket(championshipData.registeredPlayers)
+        };
+    }
+
+    function broadcastChampionshipUpdate() {
+        io.emit('championshipUpdated', getChampionshipSnapshotPayload());
+    }
+
     socket.on('getChampionshipInfo', (cb) => {
         if (typeof cb === 'function') {
-            cb({
-                seasonYear: championshipData.seasonYear,
-                championName: championshipData.championName,
-                registeredCount: championshipData.registeredPlayers.length,
-                maxPlayers: TOURNAMENT_MAX_PLAYERS,
-                stage: championshipData.stage,
-                bracket: buildTournamentBracket(championshipData.registeredPlayers)
-            });
+            cb(getChampionshipSnapshotPayload());
         }
     });
 
     socket.on('registerChampionship', (data = {}, cb) => {
-        if (championshipData.registeredPlayers.length >= TOURNAMENT_MAX_PLAYERS) {
-            if (typeof cb === 'function') cb({ ok: false, message: 'Championship bracket is full (60/60).' });
+        const stableId = String(data.playerId || data.accountKey || data.uid || socket.playerId || socket.id).trim().slice(0, 128);
+        const existingIdx = championshipData.registeredPlayers.findIndex(p => (p.id && p.id === stableId) || p.uid === socket.id);
+        if (existingIdx < 0 && championshipData.registeredPlayers.length >= TOURNAMENT_MAX_PLAYERS) {
+            if (typeof cb === 'function') cb({ ok: false, message: 'Championship bracket is full (60/60).', ...getChampionshipSnapshotPayload() });
             return;
         }
         const cleanName = (data.name || 'Player').toString().substring(0, 14);
         const country = (data.country || 'INTL').toString().substring(0, 8);
-        const existingIdx = championshipData.registeredPlayers.findIndex(p => p.uid === socket.id);
         const entry = {
+            id: stableId,
             uid: socket.id,
             name: cleanName,
             country: country,
@@ -1316,23 +1333,34 @@ io.on('connection', (socket) => {
         if (existingIdx >= 0) championshipData.registeredPlayers[existingIdx] = entry;
         else championshipData.registeredPlayers.push(entry);
 
+        const snap = getChampionshipSnapshotPayload();
+        broadcastChampionshipUpdate();
         if (typeof cb === 'function') {
-            cb({
-                ok: true,
-                registeredCount: championshipData.registeredPlayers.length,
-                maxPlayers: TOURNAMENT_MAX_PLAYERS,
-                bracket: buildTournamentBracket(championshipData.registeredPlayers)
-            });
+            cb({ ok: true, ...snap });
         }
     });
 
-    socket.on('confirmChampionshipCheckIn', (cb) => {
-        const found = championshipData.registeredPlayers.find(p => p.uid === socket.id);
+    socket.on('withdrawChampionship', (data = {}, cb) => {
+        const stableId = String(data.playerId || data.accountKey || data.uid || socket.playerId || socket.id).trim().slice(0, 128);
+        const prevLen = championshipData.registeredPlayers.length;
+        championshipData.registeredPlayers = championshipData.registeredPlayers.filter(p => !(p.id === stableId || p.uid === socket.id));
+        const snap = getChampionshipSnapshotPayload();
+        if (championshipData.registeredPlayers.length !== prevLen) {
+            broadcastChampionshipUpdate();
+        }
+        if (typeof cb === 'function') cb({ ok: true, ...snap });
+    });
+
+    socket.on('confirmChampionshipCheckIn', (data = {}, cb) => {
+        if (typeof data === 'function') { cb = data; data = {}; }
+        const stableId = String((data && (data.playerId || data.accountKey || data.uid)) || socket.playerId || socket.id).trim().slice(0, 128);
+        const found = championshipData.registeredPlayers.find(p => (p.id && p.id === stableId) || p.uid === socket.id);
         if (found) {
             found.lastCheckInAt = Date.now();
             found.confirmed = true;
+            broadcastChampionshipUpdate();
         }
-        if (typeof cb === 'function') cb({ ok: !!found });
+        if (typeof cb === 'function') cb({ ok: !!found, ...getChampionshipSnapshotPayload() });
     });
 
     socket.on('pingCheck', (sentAt, callback) => {
