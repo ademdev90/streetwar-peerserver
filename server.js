@@ -349,6 +349,44 @@ function sanitizeCareerStatsPayload(cs) {
     };
 }
 
+const SERVER_DISCOUNT_CARDS = Object.freeze({
+    5:  { pct: 5,  costGems: 50,  name: '5% Off Car Card' },
+    10: { pct: 10, costGems: 100, name: '10% Off Car Card' },
+    25: { pct: 25, costGems: 250, name: '25% Off Car Card' },
+    50: { pct: 50, costGems: 500, name: '50% Off Car Card' }
+});
+
+const SERVER_CAR_CATALOG = Object.freeze({
+    0:  { coins: 0,     gems: 0,    cash: 0,   passTier10Only: false },
+    1:  { coins: 6500,  gems: 0,    cash: 0,   passTier10Only: false },
+    2:  { coins: 24000, gems: 0,    cash: 0,   passTier10Only: false },
+    3:  { coins: 52000, gems: 0,    cash: 0,   passTier10Only: false },
+    4:  { coins: 0,     gems: 0,    cash: 0,   passTier10Only: true },
+    5:  { coins: 70000, gems: 350,  cash: 0,   passTier10Only: false },
+    6:  { coins: 95000, gems: 550,  cash: 0,   passTier10Only: false },
+    7:  { coins: 0,     gems: 1200, cash: 0,   passTier10Only: false },
+    8:  { coins: 14000, gems: 0,    cash: 0,   passTier10Only: false },
+    9:  { coins: 36000, gems: 0,    cash: 0,   passTier10Only: false },
+    10: { coins: 44000, gems: 0,    cash: 0,   passTier10Only: false },
+    11: { coins: 62000, gems: 0,    cash: 0,   passTier10Only: false },
+    12: { coins: 85000, gems: 450,  cash: 0,   passTier10Only: false },
+    13: { coins: 48000, gems: 0,    cash: 0,   passTier10Only: false },
+    14: { coins: 58000, gems: 0,    cash: 0,   passTier10Only: false },
+    15: { coins: 75000, gems: 300,  cash: 0,   passTier10Only: false },
+    16: { coins: 88000, gems: 400,  cash: 0,   passTier10Only: false },
+    17: { coins: 0,     gems: 2400, cash: 300, passTier10Only: false }
+});
+
+function sanitizeDiscountCardsPayload(raw) {
+    const src = (raw && typeof raw === 'object') ? raw : {};
+    return {
+        5:  Math.max(0, Math.floor(Number(src[5]  ?? src['5'])  || 0)),
+        10: Math.max(0, Math.floor(Number(src[10] ?? src['10']) || 0)),
+        25: Math.max(0, Math.floor(Number(src[25] ?? src['25']) || 0)),
+        50: Math.max(0, Math.floor(Number(src[50] ?? src['50']) || 0))
+    };
+}
+
 function syncOnlinePlayerProfile(payload = {}, socketId = '') {
     const cleanId = String(payload.playerId || '').trim().toUpperCase().slice(0, 24);
     if (!cleanId) return null;
@@ -368,6 +406,9 @@ function syncOnlinePlayerProfile(payload = {}, socketId = '') {
         awakenedCars: Array.isArray(payload.awakenedCars)
             ? payload.awakenedCars.map(Number).filter(n => !isNaN(n)).slice(0, 50)
             : (Array.isArray(prev.awakenedCars) ? prev.awakenedCars : []),
+        discountCards: payload.discountCards
+            ? sanitizeDiscountCardsPayload(payload.discountCards)
+            : (prev.discountCards || sanitizeDiscountCardsPayload({})),
         careerStats: payload.careerStats
             ? sanitizeCareerStatsPayload(payload.careerStats)
             : (prev.careerStats || sanitizeCareerStatsPayload({})),
@@ -686,6 +727,96 @@ io.on('connection', (socket) => {
         }
         if (typeof cb === 'function') {
             cb({ ok: !!rec, profile: toPublicProfileDTO(rec), friendState });
+        }
+    });
+
+    // Authoritative validation for Car Discount Card purchases & Car Purchases
+    socket.on('buyDiscountCard', (data = {}, cb) => {
+        const tier = Number(data.tier);
+        const cardSpec = SERVER_DISCOUNT_CARDS[tier];
+        if (!cardSpec) {
+            if (typeof cb === 'function') cb({ ok: false, message: 'Invalid discount card tier.' });
+            return;
+        }
+        const curGems = Math.max(0, Math.floor(Number(data.gems) || 0));
+        if (curGems < cardSpec.costGems) {
+            if (typeof cb === 'function') cb({ ok: false, message: `Not enough Gems! Need ${cardSpec.costGems} Gems.` });
+            return;
+        }
+        const dirRec = socket.playerId ? onlinePlayerDirectory.get(socket.playerId) : null;
+        const cards = sanitizeDiscountCardsPayload(data.discountCards || (dirRec && dirRec.discountCards));
+        cards[tier] = (cards[tier] || 0) + 1;
+        if (dirRec) dirRec.discountCards = cards;
+
+        if (typeof cb === 'function') {
+            cb({
+                ok: true,
+                tier,
+                costGems: cardSpec.costGems,
+                remainingGems: curGems - cardSpec.costGems,
+                discountCards: cards
+            });
+        }
+    });
+
+    socket.on('validateCarPurchase', (data = {}, cb) => {
+        const carId = Number(data.carId);
+        const spec = SERVER_CAR_CATALOG[carId];
+        if (!spec || spec.passTier10Only) {
+            if (typeof cb === 'function') cb({ ok: false, message: 'This car cannot be purchased directly.' });
+            return;
+        }
+
+        const dirRec = socket.playerId ? onlinePlayerDirectory.get(socket.playerId) : null;
+        const cards = sanitizeDiscountCardsPayload(data.discountCards || (dirRec && dirRec.discountCards));
+        const pct = Number(data.discountPct) || 0;
+        if (pct !== 0) {
+            if (!SERVER_DISCOUNT_CARDS[pct]) {
+                if (typeof cb === 'function') cb({ ok: false, message: 'Invalid discount card selected.' });
+                return;
+            }
+            if ((cards[pct] || 0) <= 0) {
+                if (typeof cb === 'function') cb({ ok: false, message: `You do not own a ${pct}% Off Car Card.` });
+                return;
+            }
+        }
+
+        const mult = (100 - pct) / 100;
+        const finalCoins = Math.max(0, Math.round(spec.coins * mult));
+        const finalGems = Math.max(0, Math.round(spec.gems * mult));
+        const finalCash = Math.max(0, Math.round(spec.cash * mult));
+
+        const curCoins = Math.max(0, Math.floor(Number(data.coins) || 0));
+        const curGems = Math.max(0, Math.floor(Number(data.gems) || 0));
+        const curCash = Math.max(0, Math.floor(Number(data.cash) || 0));
+
+        if (curCoins < finalCoins || curGems < finalGems || curCash < finalCash) {
+            if (typeof cb === 'function') cb({ ok: false, message: 'Not enough Gold, Gems, or Cash!' });
+            return;
+        }
+
+        if (pct > 0) {
+            cards[pct] = Math.max(0, (cards[pct] || 0) - 1);
+        }
+        if (dirRec) {
+            dirRec.discountCards = cards;
+            if (!Array.isArray(dirRec.ownedCars)) dirRec.ownedCars = [0];
+            if (!dirRec.ownedCars.includes(carId)) dirRec.ownedCars.push(carId);
+        }
+
+        if (typeof cb === 'function') {
+            cb({
+                ok: true,
+                carId,
+                discountPct: pct,
+                finalCoins,
+                finalGems,
+                finalCash,
+                remainingCoins: curCoins - finalCoins,
+                remainingGems: curGems - finalGems,
+                remainingCash: curCash - finalCash,
+                discountCards: cards
+            });
         }
     });
 
@@ -2022,7 +2153,7 @@ function simulateRoomStep(room) {
                     angle: t.angle,
                     ownerUid: t.ownerUid,
                     sourceUid: t.ownerUid,
-                    dmg: 55,
+                    dmg: 30,
                     isHeart: false,
                     isSniper: true,
                     isEmpArc: false,
@@ -2217,7 +2348,22 @@ function simulateRoomStep(room) {
         }
 
         let hit = false;
-        const hitObs = st.obstacles.find(o => Math.hypot(b.x - o.x, b.y - o.y) < o.r);
+        for (let ti = st.turrets.length - 1; ti >= 0; ti--) {
+            const t = st.turrets[ti];
+            if (b.ownerUid !== t.ownerUid) {
+                const tOwner = st.cars.find(c => c.uid === t.ownerUid);
+                if (!tOwner || !ownerCar || !areServerCarsAllied(st.mode, ownerCar, tOwner)) {
+                    if (Math.hypot(t.x - b.x, t.y - b.y) < 26) {
+                        const tDmg = Math.max(1, Math.round(b.dmg || 20));
+                        t.hp = (typeof t.hp === 'number' ? t.hp : 100) - tDmg;
+                        if (t.hp <= 0) st.turrets.splice(ti, 1);
+                        hit = true;
+                        break;
+                    }
+                }
+            }
+        }
+        const hitObs = !hit ? st.obstacles.find(o => Math.hypot(b.x - o.x, b.y - o.y) < o.r) : null;
         if (hitObs) {
             if (b.bouncesLeft > 0) {
                 const dObs = Math.max(1, Math.hypot(b.x - hitObs.x, b.y - hitObs.y));
@@ -2877,28 +3023,35 @@ function serverCarSecondaryAbility(st, car) {
     if (sType === 1) {
         car.radarTimer = 600;
     } else if (sType === 2) {
+        st.turrets = st.turrets.filter(t => t.ownerUid !== car.uid);
         st.turrets.push({
             x: car.x,
             y: car.y,
             angle: car.angle,
             timer: 720,
             shootCD: 20,
+            hp: 100,
+            maxHp: 100,
             ownerUid: car.uid,
             team: car.team
         });
     } else if (sType === 3) {
         car.dualSkillReady = true;
     } else if (sType === 4) {
-        const wallDist = 70;
-        st.walls.push({
-            x: car.x + Math.cos(car.angle) * wallDist,
-            y: car.y + Math.sin(car.angle) * wallDist,
-            angle: car.angle + Math.PI / 2,
-            length: 115,
-            timer: 480,
-            ownerUid: car.uid,
-            team: car.team
-        });
+        const wallDist = 72;
+        const segLen = 86;
+        for (let side = 0; side < 4; side++) {
+            const a = car.angle + side * (Math.PI / 2);
+            st.walls.push({
+                x: car.x + Math.cos(a) * wallDist,
+                y: car.y + Math.sin(a) * wallDist,
+                angle: a + Math.PI / 2,
+                length: segLen,
+                timer: 480,
+                ownerUid: car.uid,
+                team: car.team
+            });
+        }
     } else if (sType === 5) {
         if (car.abilCD > 0) {
             car.abilCD = Math.max(0, Math.floor(car.abilCD * 0.4));
@@ -3064,8 +3217,8 @@ function buildRoomSnapshot(room, includeStatic = false) {
         mines: st.mines.map(m => ({ x: Math.round(m.x), y: Math.round(m.y), timer: m.timer })),
         lavas: st.lavas.map(l => ({ x: Math.round(l.x), y: Math.round(l.y), timer: l.timer })),
         fogs: st.fogs.map(f => ({ x: Math.round(f.x), y: Math.round(f.y), timer: f.timer })),
-        turrets: st.turrets.map(t => ({ x: Math.round(t.x), y: Math.round(t.y), angle: t.angle, timer: t.timer })),
-        walls: st.walls.map(w => ({ x: Math.round(w.x), y: Math.round(w.y), angle: w.angle, length: w.length || 115, timer: w.timer })),
+        turrets: st.turrets.map(t => ({ x: Math.round(t.x), y: Math.round(t.y), angle: t.angle, timer: t.timer, hp: typeof t.hp === 'number' ? t.hp : 100, maxHp: t.maxHp || 100 })),
+        walls: st.walls.map(w => ({ x: Math.round(w.x), y: Math.round(w.y), angle: w.angle, length: w.length || 86, timer: w.timer })),
         debris: (st.debris || []).map(d => ({ x: Math.round(d.x), y: Math.round(d.y), r: d.r || 13, timer: d.timer })),
         bullets: st.bullets.map(b => ({
             x: Math.round(b.x), y: Math.round(b.y),
@@ -3130,6 +3283,19 @@ const POLAR_GEM_PACKS = Object.freeze({
     'e8352f00-80e0-443b-a924-5a68395a83d8': { gems: 14500, priceUsd: '99.99', label: '14500 Gems Pack' }
 });
 
+const MONTHLY_DRIVER_PACK_PRODUCT_ID = '87d36a3f-89e9-4fc9-bf0e-e09c3bcf4e38';
+const MONTHLY_DRIVER_PACK_CHECKOUT_URL = 'https://buy.polar.sh/polar_cl_fjNAIEgh5TBQPl56REIFRcUnhxyA4R9uwcUik14Ko90';
+const POLAR_SPECIAL_OFFERS = Object.freeze({
+    [MONTHLY_DRIVER_PACK_PRODUCT_ID]: {
+        offer: 'monthly_driver_pack',
+        gems: 50,
+        cash: 10,
+        coins: 2500,
+        priceUsd: '2.99',
+        label: 'Monthly Driver Pack'
+    }
+});
+
 const processedPolarOrders = new Set();
 const inFlightPolarOrders = new Set();
 const pendingPolarGemClaims = new Map(); // accountKey -> [{ orderId, productId, gems, label, ts }]
@@ -3161,24 +3327,35 @@ function getPolarApiBase() {
 }
 
 app.post('/api/polar/create-checkout', async (req, res) => {
+    const body = req.body || {};
+    const productId = String(body.productId || '').trim();
+    const pack = POLAR_GEM_PACKS[productId];
+    const specialOffer = POLAR_SPECIAL_OFFERS[productId];
+    if (!pack && !specialOffer) {
+        return res.status(400).json({ ok: false, message: 'Invalid productId.' });
+    }
+
     const token = (process.env.POLAR_ACCESS_TOKEN || '').trim();
     if (!token) {
+        if (productId === MONTHLY_DRIVER_PACK_PRODUCT_ID) {
+            return res.json({
+                ok: true,
+                checkoutUrl: MONTHLY_DRIVER_PACK_CHECKOUT_URL,
+                directLink: true
+            });
+        }
         return res.status(503).json({
             ok: false,
             message: 'Polar payment gateway is not configured on Render yet (missing POLAR_ACCESS_TOKEN).'
         });
     }
 
-    const body = req.body || {};
-    const productId = String(body.productId || '').trim();
-    const pack = POLAR_GEM_PACKS[productId];
-    if (!pack) {
-        return res.status(400).json({ ok: false, message: 'Invalid gem pack productId.' });
-    }
-
     const accountKey = String(body.accountKey || '').trim().slice(0, 128);
     const uid = String(body.uid || '').trim().slice(0, 128);
-    const successUrl = String(body.successUrl || 'https://battlecars.netlify.app/?polar_status=success').slice(0, 300);
+    const defaultSuccess = specialOffer
+        ? 'https://battlecars.netlify.app/?polar_status=success&offer=monthly_driver_pack&checkout_id={CHECKOUT_ID}'
+        : 'https://battlecars.netlify.app/?polar_status=success';
+    const successUrl = String(body.successUrl || defaultSuccess).slice(0, 300);
 
     try {
         const polarResp = await fetch(`${getPolarApiBase()}/v1/checkouts/`, {
@@ -3194,7 +3371,8 @@ app.post('/api/polar/create-checkout', async (req, res) => {
                     accountKey: accountKey || uid || 'guest',
                     uid: uid || '',
                     productId,
-                    gems: String(pack.gems)
+                    offer: specialOffer ? specialOffer.offer : '',
+                    gems: String((pack && pack.gems) || (specialOffer && specialOffer.gems) || 0)
                 }
             })
         });
@@ -3291,16 +3469,20 @@ app.post('/api/polar/webhook', express.raw({ type: '*/*', limit: '256kb' }), asy
     }
 
     const pack = POLAR_GEM_PACKS[productId];
-    if (!pack) {
+    const specialOffer = POLAR_SPECIAL_OFFERS[productId];
+    if (!pack && !specialOffer) {
         console.warn('Polar order.paid unknown productId:', { orderId: dedupeKey, productId, meta });
         return res.json({ ok: true, warning: 'Unknown productId', productId });
     }
 
-    // Exact 1x face-value gem amount from POLAR_GEM_PACKS (never multiplied by quantity or duplicate events)
-    const gemsAmount = pack.gems;
+    const resolvedItem = pack || specialOffer;
+    const gemsAmount = resolvedItem.gems || 0;
+    const cashAmount = resolvedItem.cash || 0;
+    const coinsAmount = resolvedItem.coins || 0;
+    const offerName = resolvedItem.offer || '';
     const accountKey = String(meta.accountKey || meta.uid || '').trim();
 
-    if (!accountKey || gemsAmount <= 0) {
+    if (!accountKey || (gemsAmount <= 0 && !offerName)) {
         console.warn('Polar order.paid missing accountKey:', { orderId: dedupeKey, productId, meta });
         return res.json({ ok: true, warning: 'Missing accountKey' });
     }
@@ -3348,16 +3530,19 @@ app.post('/api/polar/webhook', express.raw({ type: '*/*', limit: '256kb' }), asy
                 list.push({
                     orderId: dedupeKey,
                     productId,
+                    offer: offerName,
                     gems: gemsAmount,
-                    label: pack.label,
+                    cash: cashAmount,
+                    coins: coinsAmount,
+                    label: resolvedItem.label,
                     ts: Date.now()
                 });
                 pendingPolarGemClaims.set(accountKey, list);
             }
         }
 
-        console.log(`Polar order.paid verified: order=${dedupeKey}, pack=${pack.label}, gems=+${gemsAmount}, account=${accountKey}`);
-        return res.json({ ok: true, grantedGems: gemsAmount, orderId: dedupeKey, accountKey });
+        console.log(`Polar order.paid verified: order=${dedupeKey}, pack=${resolvedItem.label}, gems=+${gemsAmount}, account=${accountKey}`);
+        return res.json({ ok: true, grantedGems: gemsAmount, offer: offerName, orderId: dedupeKey, accountKey });
     } finally {
         inFlightPolarOrders.delete(dedupeKey);
     }
@@ -3375,18 +3560,88 @@ app.get('/api/polar/claim', (req, res) => {
         if (claimedPolarOrderIds.has(item.orderId)) continue;
         claimedPolarOrderIds.add(item.orderId);
         const pack = item.productId ? POLAR_GEM_PACKS[item.productId] : null;
-        const exactGems = pack ? pack.gems : Math.max(0, Math.floor(Number(item.gems) || 0));
-        if (exactGems > 0) {
+        const specialOffer = item.productId ? POLAR_SPECIAL_OFFERS[item.productId] : null;
+        const resolved = pack || specialOffer;
+        const exactGems = resolved ? (resolved.gems || 0) : Math.max(0, Math.floor(Number(item.gems) || 0));
+        if (exactGems > 0 || (specialOffer && specialOffer.offer)) {
             uniqueClaims.push({
                 orderId: item.orderId,
                 productId: item.productId || '',
+                offer: (specialOffer && specialOffer.offer) || item.offer || '',
                 gems: exactGems,
-                label: pack ? pack.label : `${exactGems} Gems`
+                cash: (specialOffer && specialOffer.cash) || item.cash || 0,
+                coins: (specialOffer && specialOffer.coins) || item.coins || 0,
+                label: resolved ? resolved.label : `${exactGems} Gems`
             });
         }
     }
 
     return res.json({ ok: true, claims: uniqueClaims });
+});
+
+app.post('/api/polar/verify-checkout', async (req, res) => {
+    const body = req.body || {};
+    const checkoutId = String(body.checkoutId || '').trim().slice(0, 128);
+    const offer = String(body.offer || '').trim();
+    const accountKey = String(body.accountKey || '').trim().slice(0, 128);
+    if (!checkoutId || offer !== 'monthly_driver_pack') {
+        return res.status(400).json({ ok: false, message: 'Invalid checkout verification payload.' });
+    }
+    if (processedPolarOrders.has(checkoutId) || claimedPolarOrderIds.has(checkoutId)) {
+        return res.json({ ok: false, duplicate: true, message: 'Checkout already redeemed.' });
+    }
+
+    const token = (process.env.POLAR_ACCESS_TOKEN || '').trim();
+    if (token) {
+        try {
+            const resp = await fetch(`${getPolarApiBase()}/v1/checkouts/${encodeURIComponent(checkoutId)}`, {
+                headers: { 'Authorization': `Bearer ${token}` }
+            });
+            const cData = await resp.json().catch(() => ({}));
+            const st = String(cData.status || '').toLowerCase();
+            if (!resp.ok || (st !== 'succeeded' && st !== 'confirmed')) {
+                return res.status(402).json({ ok: false, message: 'Checkout payment not completed yet.' });
+            }
+        } catch (err) {
+            return res.status(502).json({ ok: false, message: 'Could not verify Polar checkout.' });
+        }
+    }
+
+    const dbAdmin = getPolarFirestoreAdmin();
+    if (dbAdmin) {
+        try {
+            const orderRef = dbAdmin.collection('polar_orders').doc(checkoutId);
+            let already = false;
+            await dbAdmin.runTransaction(async (tx) => {
+                const snap = await tx.get(orderRef);
+                if (snap.exists) { already = true; return; }
+                tx.set(orderRef, {
+                    orderId: checkoutId,
+                    checkoutId,
+                    productId: MONTHLY_DRIVER_PACK_PRODUCT_ID,
+                    offer: 'monthly_driver_pack',
+                    accountKey: accountKey || 'guest',
+                    createdAt: Date.now()
+                });
+            });
+            if (already) {
+                processedPolarOrders.add(checkoutId);
+                return res.json({ ok: false, duplicate: true, message: 'Checkout already redeemed.' });
+            }
+        } catch (_) {}
+    }
+
+    processedPolarOrders.add(checkoutId);
+    claimedPolarOrderIds.add(checkoutId);
+    const pack = POLAR_SPECIAL_OFFERS[MONTHLY_DRIVER_PACK_PRODUCT_ID];
+    return res.json({
+        ok: true,
+        verified: true,
+        offer: 'monthly_driver_pack',
+        gems: pack.gems,
+        cash: pack.cash,
+        coins: pack.coins
+    });
 });
 
 server.listen(port, () => {
