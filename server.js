@@ -1307,6 +1307,8 @@ io.on('connection', (socket) => {
         io.emit('championshipUpdated', getChampionshipSnapshotPayload());
     }
 
+    socket.emit('championshipUpdated', getChampionshipSnapshotPayload());
+
     socket.on('getChampionshipInfo', (cb) => {
         if (typeof cb === 'function') {
             cb(getChampionshipSnapshotPayload());
@@ -1315,7 +1317,7 @@ io.on('connection', (socket) => {
 
     socket.on('registerChampionship', (data = {}, cb) => {
         const stableId = String(data.playerId || data.accountKey || data.uid || socket.playerId || socket.id).trim().slice(0, 128);
-        const existingIdx = championshipData.registeredPlayers.findIndex(p => (p.id && p.id === stableId) || p.uid === socket.id);
+        const existingIdx = championshipData.registeredPlayers.findIndex(p => p.id === stableId);
         if (existingIdx < 0 && championshipData.registeredPlayers.length >= TOURNAMENT_MAX_PLAYERS) {
             if (typeof cb === 'function') cb({ ok: false, message: 'Championship bracket is full (60/60).', ...getChampionshipSnapshotPayload() });
             return;
@@ -1333,6 +1335,7 @@ io.on('connection', (socket) => {
         if (existingIdx >= 0) championshipData.registeredPlayers[existingIdx] = entry;
         else championshipData.registeredPlayers.push(entry);
 
+        saveChampionshipToFirestore();
         const snap = getChampionshipSnapshotPayload();
         broadcastChampionshipUpdate();
         if (typeof cb === 'function') {
@@ -1343,9 +1346,10 @@ io.on('connection', (socket) => {
     socket.on('withdrawChampionship', (data = {}, cb) => {
         const stableId = String(data.playerId || data.accountKey || data.uid || socket.playerId || socket.id).trim().slice(0, 128);
         const prevLen = championshipData.registeredPlayers.length;
-        championshipData.registeredPlayers = championshipData.registeredPlayers.filter(p => !(p.id === stableId || p.uid === socket.id));
+        championshipData.registeredPlayers = championshipData.registeredPlayers.filter(p => p.id !== stableId);
         const snap = getChampionshipSnapshotPayload();
         if (championshipData.registeredPlayers.length !== prevLen) {
+            saveChampionshipToFirestore();
             broadcastChampionshipUpdate();
         }
         if (typeof cb === 'function') cb({ ok: true, ...snap });
@@ -1354,10 +1358,11 @@ io.on('connection', (socket) => {
     socket.on('confirmChampionshipCheckIn', (data = {}, cb) => {
         if (typeof data === 'function') { cb = data; data = {}; }
         const stableId = String((data && (data.playerId || data.accountKey || data.uid)) || socket.playerId || socket.id).trim().slice(0, 128);
-        const found = championshipData.registeredPlayers.find(p => (p.id && p.id === stableId) || p.uid === socket.id);
+        const found = championshipData.registeredPlayers.find(p => p.id === stableId);
         if (found) {
             found.lastCheckInAt = Date.now();
             found.confirmed = true;
+            saveChampionshipToFirestore();
             broadcastChampionshipUpdate();
         }
         if (typeof cb === 'function') cb({ ok: !!found, ...getChampionshipSnapshotPayload() });
@@ -3348,6 +3353,35 @@ function getPolarFirestoreAdmin() {
         return null;
     }
 }
+
+async function loadChampionshipFromFirestore() {
+    const dbAdmin = getPolarFirestoreAdmin();
+    if (!dbAdmin) return;
+    try {
+        const doc = await dbAdmin.collection('championship').doc(`season_${championshipData.seasonYear}`).get();
+        if (doc.exists) {
+            const d = doc.data() || {};
+            if (Array.isArray(d.registeredPlayers)) {
+                championshipData.registeredPlayers = d.registeredPlayers.slice(0, TOURNAMENT_MAX_PLAYERS);
+            }
+            if (typeof d.championName === 'string' && d.championName.trim()) {
+                championshipData.championName = d.championName;
+            }
+        }
+    } catch (_) {}
+}
+
+function saveChampionshipToFirestore() {
+    const dbAdmin = getPolarFirestoreAdmin();
+    if (!dbAdmin) return;
+    dbAdmin.collection('championship').doc(`season_${championshipData.seasonYear}`).set({
+        seasonYear: championshipData.seasonYear,
+        championName: championshipData.championName,
+        registeredPlayers: championshipData.registeredPlayers,
+        updatedAt: Date.now()
+    }, { merge: true }).catch(() => {});
+}
+loadChampionshipFromFirestore();
 
 function getPolarApiBase() {
     const mode = (process.env.POLAR_ENV || process.env.POLAR_MODE || 'production').trim().toLowerCase();
