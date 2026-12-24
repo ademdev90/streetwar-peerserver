@@ -423,8 +423,26 @@ function syncOnlinePlayerProfile(payload = {}, socketId = '') {
     return record;
 }
 
+const PRESENCE_OFFLINE_TIMEOUT_MS = 60 * 1000;
+const GUEST_INACTIVE_CLEANUP_MS = 30 * 24 * 60 * 60 * 1000;
+
+function isDirectoryRecordOnline(rec) {
+    if (!rec || !rec.online) return false;
+    const last = Number(rec.lastSeen) || 0;
+    if (Date.now() - last > PRESENCE_OFFLINE_TIMEOUT_MS) {
+        rec.online = false;
+        return false;
+    }
+    if (rec.socketId && !io.sockets.sockets.has(rec.socketId)) {
+        rec.online = false;
+        return false;
+    }
+    return true;
+}
+
 function toPublicProfileDTO(rec) {
     if (!rec) return null;
+    const resolvedOnline = isDirectoryRecordOnline(rec);
     return {
         playerId: rec.playerId,
         uid: rec.uid,
@@ -436,7 +454,7 @@ function toPublicProfileDTO(rec) {
         ownedCars: rec.ownedCars || [0],
         awakenedCars: rec.awakenedCars || [],
         careerStats: rec.careerStats || sanitizeCareerStatsPayload({}),
-        online: !!rec.online,
+        online: resolvedOnline,
         lastSeen: rec.lastSeen || Date.now()
     };
 }
@@ -449,26 +467,213 @@ app.get('/api/player/:playerId', (req, res) => {
     return res.json({ ok: true, profile: toPublicProfileDTO(found) });
 });
 
+function isGuestRecord(rec) {
+    if (!rec || typeof rec !== 'object') return false;
+    if (rec.isGuest === true) return true;
+    const prov = String(rec.authProvider || '').toLowerCase();
+    if (prov === 'guest' || prov === 'anonymous') return true;
+    if (rec.isAnonymous === true) return true;
+    // Strictly never treat Google/Gmail/email-linked accounts as guests
+    if (rec.email && String(rec.email).includes('@')) return false;
+    if (prov === 'google' || prov === 'google.com' || prov === 'password' || prov === 'email') return false;
+    return false;
+}
 
 function recordServerLeaderboardEntry(entry) {
     if (!entry || !entry.uid) return;
-    const prev = serverLeaderboardStore.get(entry.uid) || {
-        uid: entry.uid,
+    const uid = String(entry.uid).trim();
+    if (!uid) return;
+    const prev = serverLeaderboardStore.get(uid) || {
+        uid,
         name: entry.name || 'Driver',
         country: entry.country || 'INTL',
         kills: 0,
         damage: 0,
-        wins: 0
+        wins: 0,
+        updatedAt: 0,
+        isGuest: !!entry.isGuest,
+        authProvider: entry.authProvider || (entry.isGuest ? 'guest' : 'unknown'),
+        lastActiveAt: Date.now()
     };
-    serverLeaderboardStore.set(entry.uid, {
-        uid: entry.uid,
+    const nextKills = Math.max(prev.kills || 0, Math.max(0, Math.floor(Number(entry.kills) || 0)));
+    const nextDamage = Math.max(prev.damage || 0, Math.max(0, Math.floor(Number(entry.damage) || 0)));
+    const nextWins = Math.max(prev.wins || 0, Math.max(0, Math.floor(Number(entry.wins) || 0)));
+    serverLeaderboardStore.set(uid, {
+        uid,
         name: entry.name || prev.name || 'Driver',
         country: entry.country || prev.country || 'INTL',
-        kills: Math.max(prev.kills, 0) + Math.max(0, Math.floor(Number(entry.kills) || 0)),
-        damage: Math.max(prev.damage, 0) + Math.max(0, Math.floor(Number(entry.damage) || 0)),
-        wins: Math.max(prev.wins, 0) + Math.max(0, Math.floor(Number(entry.wins) || 0))
+        kills: nextKills,
+        damage: nextDamage,
+        wins: nextWins,
+        updatedAt: Math.max(prev.updatedAt || 0, Number(entry.updatedAt) || Date.now()),
+        isGuest: typeof entry.isGuest === 'boolean' ? entry.isGuest : prev.isGuest,
+        authProvider: entry.authProvider || prev.authProvider,
+        lastActiveAt: Math.max(prev.lastActiveAt || 0, Number(entry.lastActiveAt) || Date.now())
     });
 }
+
+function deduplicateServerLeaderboardStore() {
+    const dedup = new Map();
+    let duplicatesRemoved = 0;
+    for (const [key, item] of serverLeaderboardStore.entries()) {
+        if (!item || !item.uid) {
+            duplicatesRemoved++;
+            continue;
+        }
+        const uid = String(item.uid).trim();
+        const prev = dedup.get(uid);
+        if (!prev) {
+            dedup.set(uid, Object.assign({}, item, { uid }));
+        } else {
+            duplicatesRemoved++;
+            const prevScore = (prev.kills || 0) * 1000 + (prev.wins || 0) * 500 + (prev.damage || 0);
+            const curScore = (item.kills || 0) * 1000 + (item.wins || 0) * 500 + (item.damage || 0);
+            const useCur = curScore > prevScore || (curScore === prevScore && (item.updatedAt || 0) >= (prev.updatedAt || 0));
+            dedup.set(uid, {
+                uid,
+                name: useCur ? (item.name || prev.name) : (prev.name || item.name),
+                country: useCur ? (item.country || prev.country) : (prev.country || item.country),
+                kills: Math.max(prev.kills || 0, item.kills || 0),
+                damage: Math.max(prev.damage || 0, item.damage || 0),
+                wins: Math.max(prev.wins || 0, item.wins || 0),
+                updatedAt: Math.max(prev.updatedAt || 0, item.updatedAt || 0),
+                isGuest: (prev.isGuest === false || item.isGuest === false) ? false : !!(prev.isGuest || item.isGuest),
+                authProvider: useCur ? (item.authProvider || prev.authProvider) : (prev.authProvider || item.authProvider),
+                lastActiveAt: Math.max(prev.lastActiveAt || 0, item.lastActiveAt || 0)
+            });
+        }
+    }
+    serverLeaderboardStore.clear();
+    for (const [uid, val] of dedup.entries()) {
+        serverLeaderboardStore.set(uid, val);
+    }
+    return { totalUnique: dedup.size, duplicatesRemoved };
+}
+
+async function runAccountAndLeaderboardCleanup(options = {}) {
+    const dryRun = options.dryRun !== false;
+    const now = Date.now();
+    const report = {
+        dryRun,
+        timestamp: new Date(now).toISOString(),
+        inMemoryLeaderboardDedup: deduplicateServerLeaderboardStore(),
+        inMemoryStalePresenceMarkedOffline: 0,
+        firestoreAvailable: false,
+        firestoreLeaderboardDuplicatesFound: 0,
+        firestoreLeaderboardOrphansFound: 0,
+        firestoreInactiveGuestsFound: 0,
+        firestoreDeletedCount: 0,
+        skippedNonGuestAccounts: 0
+    };
+
+    for (const rec of onlinePlayerDirectory.values()) {
+        if (rec && rec.online && (now - (Number(rec.lastSeen) || 0) > PRESENCE_OFFLINE_TIMEOUT_MS)) {
+            rec.online = false;
+            report.inMemoryStalePresenceMarkedOffline++;
+        }
+    }
+
+    const dbAdmin = (typeof getPolarFirestoreAdmin === 'function') ? getPolarFirestoreAdmin() : null;
+    if (!dbAdmin) return report;
+    report.firestoreAvailable = true;
+
+    try {
+        // 1. Deduplicate leaderboard by canonical uid
+        const lbSnap = await dbAdmin.collection('leaderboard').get();
+        const lbByUid = new Map();
+        const toDeleteRefs = [];
+
+        lbSnap.forEach(doc => {
+            const d = doc.data() || {};
+            const canonicalUid = String(d.uid || doc.id || '').trim();
+            if (!canonicalUid) {
+                report.firestoreLeaderboardOrphansFound++;
+                toDeleteRefs.push(doc.ref);
+                return;
+            }
+            const lastAct = Number(d.lastActiveAt || d.clientUpdatedAt || d.updatedAt || 0);
+            if (isGuestRecord(d) && lastAct > 0 && (now - lastAct > GUEST_INACTIVE_CLEANUP_MS)) {
+                report.firestoreInactiveGuestsFound++;
+                toDeleteRefs.push(doc.ref);
+                return;
+            }
+            const score = (Number(d.kills) || 0) * 1000 + (Number(d.wins) || 0) * 500 + (Number(d.damage) || 0);
+            const prev = lbByUid.get(canonicalUid);
+            if (!prev) {
+                lbByUid.set(canonicalUid, { doc, score, updatedAt: lastAct });
+            } else {
+                report.firestoreLeaderboardDuplicatesFound++;
+                if (score > prev.score || (score === prev.score && lastAct > prev.updatedAt)) {
+                    toDeleteRefs.push(prev.doc.ref);
+                    lbByUid.set(canonicalUid, { doc, score, updatedAt: lastAct });
+                } else {
+                    toDeleteRefs.push(doc.ref);
+                }
+            }
+        });
+
+        // 2. Scan users & playerProfiles for >30-day inactive UNLINKED Guest accounts
+        const usersSnap = await dbAdmin.collection('users').get();
+        const expiredGuestUids = new Set();
+        usersSnap.forEach(doc => {
+            const d = doc.data() || {};
+            if (!isGuestRecord(d)) {
+                report.skippedNonGuestAccounts++;
+                return;
+            }
+            const lastAct = Number(d.lastActiveAt || d.lastLoginAt || d.clientUpdatedAt || 0);
+            if (lastAct > 0 && (now - lastAct > GUEST_INACTIVE_CLEANUP_MS)) {
+                expiredGuestUids.add(doc.id);
+                toDeleteRefs.push(doc.ref);
+                report.firestoreInactiveGuestsFound++;
+            }
+        });
+
+        if (expiredGuestUids.size > 0) {
+            const profSnap = await dbAdmin.collection('playerProfiles').get();
+            profSnap.forEach(doc => {
+                const d = doc.data() || {};
+                if (d.uid && expiredGuestUids.has(d.uid) && isGuestRecord(d)) {
+                    toDeleteRefs.push(doc.ref);
+                }
+            });
+        }
+
+        if (!dryRun && toDeleteRefs.length > 0) {
+            for (let i = 0; i < toDeleteRefs.length; i += 400) {
+                const batch = dbAdmin.batch();
+                toDeleteRefs.slice(i, i + 400).forEach(ref => batch.delete(ref));
+                await batch.commit();
+                report.firestoreDeletedCount += Math.min(400, toDeleteRefs.length - i);
+            }
+        }
+    } catch (err) {
+        report.error = err && err.message ? err.message : String(err);
+    }
+    return report;
+}
+
+app.post('/api/admin/cleanup', async (req, res) => {
+    const dryRun = !(req.body && req.body.dryRun === false);
+    const report = await runAccountAndLeaderboardCleanup({ dryRun });
+    return res.json({ ok: true, report });
+});
+
+setInterval(() => {
+    for (const rec of onlinePlayerDirectory.values()) {
+        if (rec && rec.online && (Date.now() - (Number(rec.lastSeen) || 0) > PRESENCE_OFFLINE_TIMEOUT_MS)) {
+            rec.online = false;
+        }
+    }
+}, 20000);
+
+// Automated daily inactive-guest & leaderboard cleanup (dry-run disabled only when AUTO_CLEANUP_LIVE=true)
+setInterval(() => {
+    const live = String(process.env.AUTO_CLEANUP_LIVE || '').toLowerCase() === 'true';
+    runAccountAndLeaderboardCleanup({ dryRun: !live }).then(r => {
+        console.log('Scheduled cleanup report:', JSON.stringify(r));
+    }).catch(() => {});
+}, 24 * 60 * 60 * 1000);
 
 function buildTournamentBracket(playersList) {
     const pool = playersList.slice(0, TOURNAMENT_MAX_PLAYERS);
@@ -730,6 +935,28 @@ io.on('connection', (socket) => {
         }
     });
 
+    // Strict heartbeat & explicit offline signals
+    socket.on('presenceHeartbeat', (data = {}) => {
+        const pid = String(data.playerId || socket.playerId || '').trim().toUpperCase();
+        if (pid && onlinePlayerDirectory.has(pid)) {
+            const rec = onlinePlayerDirectory.get(pid);
+            rec.online = true;
+            rec.lastSeen = Date.now();
+            rec.socketId = socket.id;
+        }
+    });
+
+    socket.on('setPlayerOffline', (data = {}) => {
+        const pid = String(data.playerId || socket.playerId || '').trim().toUpperCase();
+        if (pid && onlinePlayerDirectory.has(pid)) {
+            const rec = onlinePlayerDirectory.get(pid);
+            if (!rec.socketId || rec.socketId === socket.id) {
+                rec.online = false;
+                rec.lastSeen = Date.now();
+            }
+        }
+    });
+
     // Authoritative validation for Car Discount Card purchases & Car Purchases
     socket.on('buyDiscountCard', (data = {}, cb) => {
         const tier = Number(data.tier);
@@ -839,10 +1066,11 @@ io.on('connection', (socket) => {
         }
 
         const targetRec = onlinePlayerDirectory.get(targetPlayerId);
-        const targetSocket = (targetRec && targetRec.online && targetRec.socketId)
+        const targetOnline = isDirectoryRecordOnline(targetRec);
+        const targetSocket = (targetOnline && targetRec.socketId)
             ? io.sockets.sockets.get(targetRec.socketId)
             : null;
-        if (!targetRec || !targetRec.online || !targetSocket) {
+        if (!targetRec || !targetOnline || !targetSocket) {
             const msg = 'Player is offline or unreachable.';
             socket.emit('partyError', { message: msg });
             if (typeof cb === 'function') cb({ ok: false, message: msg });
@@ -1640,7 +1868,37 @@ io.on('connection', (socket) => {
     });
 
     socket.on('leaveMatch', () => {
-        leaveRoom(socket);
+        leaveRoom(socket, true);
+    });
+
+    socket.on('rejoinActiveMatch', (data = {}, cb) => {
+        const roomId = String(data.roomId || '').trim();
+        const pid = String(data.playerId || socket.playerId || '').trim().toUpperCase();
+        const room = roomId ? rooms[roomId] : null;
+        if (!room || !room.started || !room.state) {
+            if (typeof cb === 'function') cb({ ok: false, message: 'Match no longer active.' });
+            return;
+        }
+        const takeoverCar = room.state.cars.find(c =>
+            (pid && c.ownerPlayerId && c.ownerPlayerId === pid) ||
+            (c.temporaryBot && c.ownerPlayerId === pid)
+        );
+        if (!takeoverCar) {
+            if (typeof cb === 'function') cb({ ok: false, message: 'No reconnect slot found.' });
+            return;
+        }
+        const oldUid = takeoverCar.uid;
+        takeoverCar.uid = socket.id;
+        takeoverCar.isAI = false;
+        takeoverCar.temporaryBot = false;
+        room.inputs.delete(oldUid);
+        if (!room.players.some(p => p.id === socket.id)) {
+            room.players.push({ id: socket.id, name: takeoverCar.id, carType: takeoverCar.carType, team: takeoverCar.team });
+        }
+        socket.join(roomId);
+        socket.currentRoomId = roomId;
+        disconnectedRoomSlots.delete(pid || oldUid);
+        if (typeof cb === 'function') cb({ ok: true, roomId, mode: room.mode });
     });
 
     socket.on('disconnect', () => {
@@ -1660,7 +1918,7 @@ io.on('connection', (socket) => {
         }
         removeSocketFromParty(socket, false);
         setTimeout(broadcastOnlinePlayersCount, 120);
-        leaveRoom(socket);
+        leaveRoom(socket, false);
     });
 });
 
@@ -3268,7 +3526,9 @@ function buildRoomSnapshot(room, includeStatic = false) {
     return snap;
 }
 
-function leaveRoom(socket) {
+const disconnectedRoomSlots = new Map();
+
+function leaveRoom(socket, explicitExit = false) {
     const roomId = socket.currentRoomId;
     if (!roomId) return;
     socket.leave(roomId);
@@ -3299,6 +3559,20 @@ function leaveRoom(socket) {
         if (leavingCar) {
             clearServerMindControlLinks(room.state, leavingCar);
             leavingCar.isAI = true;
+            if (!explicitExit) {
+                const pid = String(socket.playerId || leavingCar.ownerPlayerId || leavingCar.uid).trim().toUpperCase();
+                leavingCar.ownerPlayerId = pid;
+                leavingCar.temporaryBot = true;
+                disconnectedRoomSlots.set(pid, { roomId, carUid: leavingCar.uid, disconnectedAt: Date.now() });
+                setTimeout(() => {
+                    const slot = disconnectedRoomSlots.get(pid);
+                    if (slot && slot.roomId === roomId && Date.now() - slot.disconnectedAt >= 60000) {
+                        disconnectedRoomSlots.delete(pid);
+                    }
+                }, 61000);
+            } else {
+                leavingCar.temporaryBot = false;
+            }
         }
     }
 }
@@ -3388,6 +3662,26 @@ function getPolarApiBase() {
     return mode === 'sandbox' ? 'https://sandbox-api.polar.sh' : 'https://api.polar.sh';
 }
 
+function formatPolarError(err) {
+    if (!err) return 'Failed to create Polar checkout session.';
+    if (typeof err === 'string') return err.trim() || 'Failed to create Polar checkout session.';
+    if (Array.isArray(err)) {
+        const parts = err.map(item => formatPolarError(item)).filter(Boolean);
+        return parts.length ? parts.join(' | ') : 'Validation error from Polar.';
+    }
+    if (typeof err === 'object') {
+        if (err.msg) {
+            const loc = Array.isArray(err.loc) ? err.loc.slice(1).join('.') : '';
+            return loc ? `${loc}: ${err.msg}` : String(err.msg);
+        }
+        if (err.detail !== undefined) return formatPolarError(err.detail);
+        if (err.message !== undefined) return formatPolarError(err.message);
+        if (err.error !== undefined) return formatPolarError(err.error);
+        try { return JSON.stringify(err); } catch (_) { return 'Polar API error.'; }
+    }
+    return String(err);
+}
+
 app.post('/api/polar/create-checkout', async (req, res) => {
     const body = req.body || {};
     const productId = String(body.productId || '').trim();
@@ -3416,41 +3710,57 @@ app.post('/api/polar/create-checkout', async (req, res) => {
     const uid = String(body.uid || '').trim().slice(0, 128);
     const defaultSuccess = specialOffer
         ? 'https://battlecars.netlify.app/?polar_status=success&offer=monthly_driver_pack&checkout_id={CHECKOUT_ID}'
-        : 'https://battlecars.netlify.app/?polar_status=success';
-    const successUrl = String(body.successUrl || defaultSuccess).slice(0, 300);
+        : 'https://battlecars.netlify.app/?polar_status=success&checkout_id={CHECKOUT_ID}';
+    const rawSuccess = String(body.successUrl || '').trim().slice(0, 300);
+    const successUrl = /^https?:\/\/[^/]+/i.test(rawSuccess) ? rawSuccess : defaultSuccess;
 
+    const metadata = {
+        accountKey: accountKey || uid || 'guest',
+        productId,
+        gems: String((pack && pack.gems) || (specialOffer && specialOffer.gems) || 0)
+    };
+    if (uid) metadata.uid = uid;
+    if (specialOffer && specialOffer.offer) metadata.offer = specialOffer.offer;
+
+    const checkoutPayload = {
+        products: [productId],
+        success_url: successUrl,
+        metadata
+    };
+    if (body.discountCode && typeof body.discountCode === 'string' && body.discountCode.trim()) {
+        checkoutPayload.discount_code = body.discountCode.trim().slice(0, 64);
+    }
+
+    const apiUrl = `${getPolarApiBase()}/v1/checkouts/`;
     try {
-        const polarResp = await fetch(`${getPolarApiBase()}/v1/checkouts/`, {
+        const polarResp = await fetch(apiUrl, {
             method: 'POST',
             headers: {
                 'Authorization': `Bearer ${token}`,
                 'Content-Type': 'application/json'
             },
-            body: JSON.stringify({
-                products: [productId],
-                success_url: successUrl,
-                metadata: {
-                    accountKey: accountKey || uid || 'guest',
-                    uid: uid || '',
-                    productId,
-                    offer: specialOffer ? specialOffer.offer : '',
-                    gems: String((pack && pack.gems) || (specialOffer && specialOffer.gems) || 0)
-                }
-            })
+            body: JSON.stringify(checkoutPayload)
         });
 
         const data = await polarResp.json().catch(() => ({}));
         if (!polarResp.ok || !data || !data.url) {
-            console.error('Polar checkout error:', polarResp.status, data);
-            return res.status(502).json({
+            console.error('Polar checkout error:', {
+                url: apiUrl,
+                status: polarResp.status,
+                payload: checkoutPayload,
+                response: data
+            });
+            return res.status(polarResp.status >= 400 ? polarResp.status : 502).json({
                 ok: false,
-                message: (data && (data.detail || data.message)) ? String(data.detail || data.message) : 'Failed to create Polar checkout session.'
+                status: polarResp.status,
+                message: formatPolarError(data),
+                detail: data && data.detail ? data.detail : undefined
             });
         }
 
         return res.json({ ok: true, checkoutUrl: data.url, checkoutId: data.id || '' });
     } catch (err) {
-        console.error('Polar checkout network error:', err && err.message ? err.message : err);
+        console.error('Polar checkout network error:', { url: apiUrl, error: err && err.message ? err.message : err });
         return res.status(500).json({ ok: false, message: 'Network error while creating checkout session.' });
     }
 });
