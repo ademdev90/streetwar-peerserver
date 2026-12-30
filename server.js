@@ -373,8 +373,9 @@ const SERVER_CAR_CATALOG = Object.freeze({
     13: { coins: 48000, gems: 0,    cash: 0,   passTier10Only: false },
     14: { coins: 58000, gems: 0,    cash: 0,   passTier10Only: false },
     15: { coins: 75000, gems: 300,  cash: 0,   passTier10Only: false },
-    16: { coins: 88000, gems: 400,  cash: 0,   passTier10Only: false },
-    17: { coins: 0,     gems: 2400, cash: 300, passTier10Only: false }
+    16: { coins: 88000,  gems: 400,  cash: 0,   passTier10Only: false },
+    17: { coins: 0,      gems: 2400, cash: 300, passTier10Only: false },
+    18: { coins: 120000, gems: 0,    cash: 0,   passTier10Only: false }
 });
 
 function sanitizeDiscountCardsPayload(raw) {
@@ -741,6 +742,9 @@ function buildPartyMemberEntry(sock, data = {}) {
         secAbil: Number.isInteger(data.secAbil) ? data.secAbil : (dir && Number.isInteger(dir.secAbil) ? dir.secAbil : 1),
         hasPass: data.hasPass !== undefined ? !!data.hasPass : !!(dir && dir.hasPass),
         hasAwakening: data.hasAwakening !== undefined ? !!data.hasAwakening : !!(dir && dir.hasAwakening),
+        carSkin: data.carSkin ? String(data.carSkin).slice(0, 48) : (dir && dir.carSkin ? dir.carSkin : null),
+        shootSkin: data.shootSkin ? String(data.shootSkin).slice(0, 48) : (dir && dir.shootSkin ? dir.shootSkin : null),
+        killSkin: data.killSkin ? String(data.killSkin).slice(0, 48) : (dir && dir.killSkin ? dir.killSkin : null),
         level: Math.max(1, Math.floor(Number(data.level !== undefined ? data.level : (dir && dir.level)) || 1))
     };
 }
@@ -1648,6 +1652,9 @@ io.on('connection', (socket) => {
                 secAbil: m.secAbil,
                 hasPass: m.hasPass,
                 hasAwakening: m.hasAwakening,
+                carSkin: m.carSkin || null,
+                shootSkin: m.shootSkin || null,
+                killSkin: m.killSkin || null,
                 partyId: m.partyId,
                 socket: m.socket
             });
@@ -1728,6 +1735,9 @@ io.on('connection', (socket) => {
                 secAbil: m.secAbil,
                 hasPass: m.hasPass,
                 hasAwakening: m.hasAwakening,
+                carSkin: m.carSkin || null,
+                shootSkin: m.shootSkin || null,
+                killSkin: m.killSkin || null,
                 partyId: m.partyId,
                 socket: m.socket
             });
@@ -1801,6 +1811,9 @@ io.on('connection', (socket) => {
                 secAbil: m.secAbil,
                 hasPass: m.hasPass,
                 hasAwakening: m.hasAwakening,
+                carSkin: m.carSkin || null,
+                shootSkin: m.shootSkin || null,
+                killSkin: m.killSkin || null,
                 partyId: m.partyId,
                 socket: m.socket
             });
@@ -2180,7 +2193,11 @@ function initServerWorld(room, realPlayers, botsCount) {
     realPlayers.forEach(pData => {
         const team = assignedTeamById.has(pData.id) ? assignedTeamById.get(pData.id) : null;
         const pos = getSpawnPosition(team);
-        const carObj = createServerCar(pData.id, pData.name, pos.x, pos.y, false, pData.car, pData.secAbil, team, !!pData.hasPass, !!pData.hasAwakening);
+        const carObj = createServerCar(
+            pData.id, pData.name, pos.x, pos.y, false, pData.car, pData.secAbil, team,
+            !!pData.hasPass, !!pData.hasAwakening,
+            { carSkin: pData.carSkin || null, shootSkin: pData.shootSkin || null, killSkin: pData.killSkin || null }
+        );
         carObj.angle = Math.atan2(MAP_SIZE / 2 - pos.y, MAP_SIZE / 2 - pos.x);
         cars.push(carObj);
     });
@@ -2235,7 +2252,7 @@ function initServerWorld(room, realPlayers, botsCount) {
     };
 }
 
-function createServerCar(uid, name, x, y, isAI, carType, secType, team, hasPass = false, hasAwakening = false) {
+function createServerCar(uid, name, x, y, isAI, carType, secType, team, hasPass = false, hasAwakening = false, skins = null) {
     return {
         uid: uid,
         id: name,
@@ -2259,6 +2276,15 @@ function createServerCar(uid, name, x, y, isAI, carType, secType, team, hasPass 
         cdBoostReady: false,
         hasPass: !!hasPass,
         hasAwakening: !!hasAwakening,
+        carSkin: (skins && skins.carSkin) || null,
+        shootSkin: (skins && skins.shootSkin) || null,
+        killSkin: (skins && skins.killSkin) || null,
+        windyBurstStep: 0,
+        tornadoTimer: 0,
+        tornadoOwnerAwakened: false,
+        shieldDmgAbsorbed: 0,
+        shieldBreakHeals: 0,
+        shieldFromBlue: false,
         w: 38,
         h: 65,
         alive: true,
@@ -2697,8 +2723,12 @@ function simulateRoomStep(room) {
                 if (b.isCurseOrb) {
                     target.curseTimer = 600;
                     target.cursedByUid = ownerCar ? ownerCar.uid : b.ownerUid;
+                } else if (b.isTornado) {
+                    target.tornadoTimer = 300;
+                    target.tornadoOwnerAwakened = !!(ownerCar && ownerCar.hasAwakening && ownerCar.carType === 18);
                 } else if (b.isHeart) {
-                    target.stunTimer = 180;
+                    const distFromOrigin = Math.hypot(b.x - (b.startX !== undefined ? b.startX : b.x), b.y - (b.startY !== undefined ? b.startY : b.y));
+                    target.stunTimer = Math.max(60, Math.round(180 - (distFromOrigin / 800) * 120));
                 } else if (b.isEmpArc) {
                     target.silenceTimer = 300;
                     target.abilActive = 0;
@@ -2822,7 +2852,45 @@ function updateServerCar(room, car) {
     if (car.shieldTimer > 0) {
         car.shieldTimer--;
         if (car.shieldTimer <= 0) {
+            if (car.shieldFromBlue && car.shield > 0 && (car.shieldBreakHeals || 0) === 0) {
+                car.hp = Math.min(car.maxHp, car.hp + 10);
+            }
             car.shield = 0;
+            car.shieldFromBlue = false;
+            car.shieldDmgAbsorbed = 0;
+            car.shieldBreakHeals = 0;
+        }
+    }
+    if (car.tornadoTimer > 0) {
+        car.tornadoTimer--;
+        const isAwk = !!car.tornadoOwnerAwakened;
+        st.bullets.forEach(bl => {
+            if (bl.isTornado) return;
+            const isAbilProj = !!(bl.isHeart || bl.isEmpArc || bl.isHackArrow || bl.isHook || bl.isCurseOrb || bl.isDarkLightBeam || bl.isSniper);
+            if (isAbilProj && !isAwk) return;
+            const d = Math.hypot(car.x - bl.x, car.y - bl.y);
+            if (d > 8 && d < 260) {
+                const spd = Math.hypot(bl.vx, bl.vy) || 14;
+                const angTo = Math.atan2(car.y - bl.y, car.x - bl.x);
+                const curAng = Math.atan2(bl.vy, bl.vx);
+                let diff = angTo - curAng;
+                while (diff > Math.PI) diff -= Math.PI * 2;
+                while (diff < -Math.PI) diff += Math.PI * 2;
+                const newAng = curAng + Math.max(-0.18, Math.min(0.18, diff));
+                bl.vx = Math.cos(newAng) * spd;
+                bl.vy = Math.sin(newAng) * spd;
+                bl.angle = newAng;
+            }
+        });
+        if (isAwk && Array.isArray(st.mines)) {
+            st.mines.forEach(mn => {
+                const dm = Math.hypot(car.x - mn.x, car.y - mn.y);
+                if (dm > 12 && dm < 260) {
+                    const pull = 3.2;
+                    mn.x += ((car.x - mn.x) / dm) * pull;
+                    mn.y += ((car.y - mn.y) / dm) * pull;
+                }
+            });
         }
     }
     if (car.healOverTimeRemaining > 0) {
@@ -3168,9 +3236,9 @@ function updateServerBotAI(st, car) {
 function createServerBullet(st, car, angOffset, isHeart = false, customDmg = null, isSniper = false, isEmpArc = false, isHackArrow = false, customOwnerUid = null, isHook = false, extraOpts = null) {
     const opts = extraOpts || {};
     let shootAngle = car.angle + angOffset;
-    const dmg = isHeart ? 0 : (customDmg !== null ? customDmg : 18);
+    const dmg = isHeart ? 0 : (customDmg !== null ? customDmg : 15);
 
-    if (carHasTrait(car, 4) && car.abilActive > 0 && !isHeart && !isHackArrow && !isEmpArc && !isHook && !opts.isCurseOrb) {
+    if (carHasTrait(car, 4) && car.abilActive > 0 && !isHeart && !isHackArrow && !isEmpArc && !isHook && !opts.isCurseOrb && !opts.isTornado) {
         let closest = null, minDist = Infinity;
         st.cars.forEach(c => {
             if (c.uid !== car.uid && c.alive && !c.isReviving) {
@@ -3184,12 +3252,16 @@ function createServerBullet(st, car, angOffset, isHeart = false, customDmg = nul
         }
     }
 
-    const speed = isHeart ? 10 : (isSniper ? 22 : (isHook ? 21 : (opts.isCurseOrb ? 17 : (isHackArrow ? 18 : (isEmpArc ? 15 : 16)))));
+    const speed = isHeart ? 10 : (opts.isTornado ? 13 : (isSniper ? 22 : (isHook ? 21 : (opts.isCurseOrb ? 17 : (isHackArrow ? 18 : (isEmpArc ? 15 : 16))))));
     const perpAngle = shootAngle + Math.PI / 2;
     const lat = opts.lateralOffset || 0;
+    const spawnX = car.x + Math.cos(shootAngle) * 28 + Math.cos(perpAngle) * lat;
+    const spawnY = car.y + Math.sin(shootAngle) * 28 + Math.sin(perpAngle) * lat;
     st.bullets.push({
-        x: car.x + Math.cos(shootAngle) * 28 + Math.cos(perpAngle) * lat,
-        y: car.y + Math.sin(shootAngle) * 28 + Math.sin(perpAngle) * lat,
+        x: spawnX,
+        y: spawnY,
+        startX: spawnX,
+        startY: spawnY,
         distanceTraveled: 0,
         vx: Math.round(Math.cos(shootAngle) * speed * 100) / 100,
         vy: Math.round(Math.sin(shootAngle) * speed * 100) / 100,
@@ -3204,7 +3276,10 @@ function createServerBullet(st, car, angOffset, isHeart = false, customDmg = nul
         isHook: isHook,
         isDarkLightBeam: !!opts.isDarkLightBeam,
         bouncesLeft: opts.bouncesLeft || 0,
-        isCurseOrb: !!opts.isCurseOrb
+        isCurseOrb: !!opts.isCurseOrb,
+        isWindySnow: !!opts.isWindySnow,
+        isTornado: !!opts.isTornado,
+        shootSkin: car.shootSkin || null
     });
 }
 
@@ -3215,6 +3290,16 @@ function serverCarShoot(st, car, customOwnerUid = null) {
     if (car.carType === 17) {
         createServerBullet(st, car, 0, false, 11, false, false, false, customOwnerUid, false, { isDarkLightBeam: true, bouncesLeft: 3, lateralOffset: -11 });
         createServerBullet(st, car, 0, false, 11, false, false, false, customOwnerUid, false, { isDarkLightBeam: true, bouncesLeft: 3, lateralOffset: 11 });
+    } else if (car.carType === 18) {
+        const step = (car.windyBurstStep || 0) % 2;
+        if (step === 0) {
+            createServerBullet(st, car, 0, false, 15, false, false, false, customOwnerUid, false, { isWindySnow: true });
+        } else {
+            createServerBullet(st, car, 0, false, 15, false, false, false, customOwnerUid, false, { isWindySnow: true, lateralOffset: -10 });
+            createServerBullet(st, car, 0, false, 15, false, false, false, customOwnerUid, false, { isWindySnow: true, lateralOffset: 10 });
+        }
+        car.windyBurstStep = step + 1;
+        car.shootCD = Math.max(car.shootCD || 0, 32);
     } else {
         createServerBullet(st, car, 0, false, null, false, false, false, customOwnerUid, false);
     }
@@ -3225,7 +3310,17 @@ function serverCarShoot(st, car, customOwnerUid = null) {
 }
 
 function executeServerSkillEffect(st, car, skillType) {
-    if (skillType === 0) { car.abilCD = Math.max(car.abilCD, 900); car.shield = 100; car.shieldTimer = 300; }
+    if (skillType === 0) {
+        car.abilCD = Math.max(car.abilCD, 900);
+        car.shield = 100;
+        car.shieldTimer = 300;
+        car.shieldDmgAbsorbed = 0;
+        car.shieldBreakHeals = 0;
+        car.shieldFromBlue = !!(car.hasAwakening && car.carType === 0);
+    } else if (skillType === 18) {
+        car.abilCD = Math.max(car.abilCD, 720);
+        createServerBullet(st, car, 0, false, 0, false, false, false, null, false, { isTornado: true });
+    }
     else if (skillType === 1) { car.abilCD = Math.max(car.abilCD, 600); car.abilActive = Math.max(car.abilActive, 300); car.healOverTimeRemaining = 300; car.healOverTimeTick = 0; }
     else if (skillType === 2) { car.abilCD = Math.max(car.abilCD, 600); car.abilActive = Math.max(car.abilActive, 200); }
     else if (skillType === 3) { car.abilCD = Math.max(car.abilCD, 600); car.abilActive = Math.max(car.abilActive, 200); }
@@ -3367,11 +3462,22 @@ function damageServerCar(room, car, amt, attacker) {
     }
 
     if (car.shield > 0) {
+        const absorbed = Math.min(car.shield, finalAmt);
         car.shield -= finalAmt;
+        if (car.shieldFromBlue) {
+            car.shieldDmgAbsorbed = (car.shieldDmgAbsorbed || 0) + absorbed;
+            const milestones = Math.min(2, Math.floor(car.shieldDmgAbsorbed / 50));
+            const prevHeals = car.shieldBreakHeals || 0;
+            if (milestones > prevHeals) {
+                car.hp = Math.min(car.maxHp, car.hp + (milestones - prevHeals) * 10);
+                car.shieldBreakHeals = milestones;
+            }
+        }
         if (car.shield <= 0) {
             car.hp += car.shield;
             car.shield = 0;
             car.shieldTimer = 0;
+            car.shieldFromBlue = false;
         }
     } else {
         car.hp -= finalAmt;
@@ -3502,7 +3608,9 @@ function buildRoomSnapshot(room, includeStatic = false) {
             controlledByUid: c.controlledByUid || null,
             shield: Math.round(c.shield), shieldTimer: c.shieldTimer || 0, ammo: c.ammo, maxAmmo: c.maxAmmo, reloadTimer: c.reloadTimer || 0, abilActive: c.abilActive, abilCD: c.abilCD,
             shootCD: c.shootCD, kills: c.kills, dmgDealt: Math.round(c.dmgDealt || 0),
-            flagsScored: c.flagsScored || 0, rank: c.rank
+            flagsScored: c.flagsScored || 0, rank: c.rank,
+            carSkin: c.carSkin || null, shootSkin: c.shootSkin || null, killSkin: c.killSkin || null,
+            tornadoTimer: c.tornadoTimer || 0, tornadoOwnerAwakened: !!c.tornadoOwnerAwakened
         })),
         drops: st.drops,
         mines: st.mines.map(m => ({ x: Math.round(m.x), y: Math.round(m.y), timer: m.timer })),
@@ -3515,7 +3623,10 @@ function buildRoomSnapshot(room, includeStatic = false) {
             x: Math.round(b.x), y: Math.round(b.y),
             vx: b.vx, vy: b.vy, angle: b.angle || 0,
             isHeart: !!b.isHeart, isSniper: !!b.isSniper,
-            isEmpArc: !!b.isEmpArc, isHackArrow: !!b.isHackArrow, isHook: !!b.isHook, isDarkLightBeam: !!b.isDarkLightBeam, isCurseOrb: !!b.isCurseOrb
+            isEmpArc: !!b.isEmpArc, isHackArrow: !!b.isHackArrow, isHook: !!b.isHook,
+            isDarkLightBeam: !!b.isDarkLightBeam, isCurseOrb: !!b.isCurseOrb,
+            isWindySnow: !!b.isWindySnow, isTornado: !!b.isTornado,
+            shootSkin: b.shootSkin || null
         }))
     };
 
