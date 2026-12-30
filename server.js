@@ -765,6 +765,9 @@ function syncMemberFromDirectory(party, sock, rec) {
         if (Number.isInteger(rec.car) && member.car !== rec.car) { member.car = rec.car; changed = true; }
         if (Number.isInteger(rec.secAbil) && member.secAbil !== rec.secAbil) { member.secAbil = rec.secAbil; changed = true; }
         if (member.hasAwakening !== !!rec.hasAwakening) { member.hasAwakening = !!rec.hasAwakening; changed = true; }
+        if ((member.carSkin || null) !== (rec.carSkin || null)) { member.carSkin = rec.carSkin || null; changed = true; }
+        if ((member.shootSkin || null) !== (rec.shootSkin || null)) { member.shootSkin = rec.shootSkin || null; changed = true; }
+        if ((member.killSkin || null) !== (rec.killSkin || null)) { member.killSkin = rec.killSkin || null; changed = true; }
     }
     if (party.leaderSocketId === sock.id && member.playerId && party.leaderPlayerId !== member.playerId) {
         party.leaderPlayerId = member.playerId;
@@ -944,9 +947,12 @@ io.on('connection', (socket) => {
 
     // Live skin equip/unequip sync across directory, party, private rooms, and active matches
     socket.on('updatePlayerSkins', (data = {}) => {
-        const carSkin = data.carSkin ? String(data.carSkin).slice(0, 48) : null;
-        const shootSkin = data.shootSkin ? String(data.shootSkin).slice(0, 48) : null;
-        const killSkin = data.killSkin ? String(data.killSkin).slice(0, 48) : null;
+        const rawCar = (data.carSkin !== undefined ? data.carSkin : data.skinId);
+        const rawShoot = (data.shootSkin !== undefined ? data.shootSkin : data.shootEffect);
+        const rawKill = (data.killSkin !== undefined ? data.killSkin : data.killEffect);
+        const carSkin = rawCar ? String(rawCar).slice(0, 48) : null;
+        const shootSkin = rawShoot ? String(rawShoot).slice(0, 48) : null;
+        const killSkin = rawKill ? String(rawKill).slice(0, 48) : null;
         const pid = String(socket.playerId || data.playerId || '').trim().toUpperCase();
         if (pid && onlinePlayerDirectory.has(pid)) {
             const rec = onlinePlayerDirectory.get(pid);
@@ -968,12 +974,14 @@ io.on('connection', (socket) => {
         if (typeof rooms === 'object' && rooms) {
             for (const room of Object.values(rooms)) {
                 if (!room) continue;
+                let touchedRoom = false;
                 if (Array.isArray(room.players)) {
                     const rp = room.players.find(p => p.socket && p.socket.id === socket.id);
                     if (rp) {
                         rp.carSkin = carSkin;
                         rp.shootSkin = shootSkin;
                         rp.killSkin = killSkin;
+                        touchedRoom = true;
                     }
                 }
                 if (room.state && Array.isArray(room.state.cars)) {
@@ -982,7 +990,18 @@ io.on('connection', (socket) => {
                         rc.carSkin = carSkin;
                         rc.shootSkin = shootSkin;
                         rc.killSkin = killSkin;
+                        touchedRoom = true;
                     }
+                }
+                if (touchedRoom) {
+                    if (!room.started && typeof broadcastLobbyState === 'function') broadcastLobbyState(room.id);
+                    io.to(room.id).emit('playerSkinsUpdated', {
+                        uid: socket.id,
+                        playerId: pid,
+                        carSkin,
+                        shootSkin,
+                        killSkin
+                    });
                 }
             }
         }
@@ -2034,7 +2053,11 @@ function broadcastLobbyState(roomId) {
     const room = rooms[roomId];
     if (!room || room.started) return;
     const maxPlayers = getMaxPlayersForMode(room.mode);
-    const playersList = room.players.map(p => ({ id: p.id, name: p.name, car: p.car, secAbil: p.secAbil, hasPass: !!p.hasPass }));
+    const playersList = room.players.map(p => ({
+        id: p.id, name: p.name, car: p.car, secAbil: p.secAbil, hasPass: !!p.hasPass,
+        carSkin: p.carSkin || null, shootSkin: p.shootSkin || null, killSkin: p.killSkin || null,
+        skinId: p.carSkin || null
+    }));
     io.to(roomId).emit('lobbyUpdate', {
         roomId: roomId,
         playersCount: room.players.length,
@@ -2896,7 +2919,10 @@ function updateServerCar(room, car) {
 
     if (car.reloadTimer > 0) {
         car.reloadTimer--;
-        if (car.reloadTimer <= 0) car.ammo = car.maxAmmo;
+        if (car.reloadTimer <= 0) {
+            car.ammo = car.maxAmmo;
+            car.windyBurstStep = 0;
+        }
     }
     if (car.shieldTimer > 0) {
         car.shieldTimer--;
@@ -3044,12 +3070,12 @@ function updateServerCar(room, car) {
             car.reloadTimer = 90;
         }
         if (ctrl.shoot && car.shootCD <= 0 && car.reloadTimer <= 0) {
-            const ammoNeeded = (car.carType === 17) ? 2 : 1;
+            const ammoNeeded = getServerCarAmmoNeeded(car);
             if (car.ammo >= ammoNeeded) {
                 serverCarShoot(st, car, activeController.uid);
-                car.ammo -= ammoNeeded;
-                car.shootCD = 12;
-                if (car.ammo < ammoNeeded) car.reloadTimer = 90;
+                car.ammo = Math.max(0, car.ammo - ammoNeeded);
+                car.shootCD = (car.carType === 18) ? 32 : 12;
+                if (car.ammo <= 0 || (car.carType === 18 && car.ammo < getServerCarAmmoNeeded(car))) car.reloadTimer = 90;
             } else {
                 car.reloadTimer = 90;
             }
@@ -3071,12 +3097,12 @@ function updateServerCar(room, car) {
             car.reloadTimer = 90;
         }
         if (control.shoot && car.shootCD <= 0 && car.reloadTimer <= 0) {
-            const ammoNeeded = (car.carType === 17) ? 2 : 1;
+            const ammoNeeded = getServerCarAmmoNeeded(car);
             if (car.ammo >= ammoNeeded) {
                 serverCarShoot(st, car);
-                car.ammo -= ammoNeeded;
-                car.shootCD = 12;
-                if (car.ammo < ammoNeeded) car.reloadTimer = 90;
+                car.ammo = Math.max(0, car.ammo - ammoNeeded);
+                car.shootCD = (car.carType === 18) ? 32 : 12;
+                if (car.ammo <= 0 || (car.carType === 18 && car.ammo < getServerCarAmmoNeeded(car))) car.reloadTimer = 90;
             } else {
                 car.reloadTimer = 90;
             }
@@ -3225,10 +3251,11 @@ function updateServerBotAI(st, car) {
             turnTowards(Math.atan2(tY - car.y, tX - car.x), 0.08);
         }
         car.speed = car.maxSpeed * 0.8;
-        if (closest && minDist < 300 && car.shootCD <= 0 && car.ammo > 0 && car.reloadTimer <= 0) {
+        const aiAmmo1 = getServerCarAmmoNeeded(car);
+        if (closest && minDist < 300 && car.shootCD <= 0 && car.ammo >= aiAmmo1 && car.reloadTimer <= 0) {
             serverCarShoot(st, car);
-            car.ammo--;
-            car.shootCD = 25;
+            car.ammo = Math.max(0, car.ammo - aiAmmo1);
+            car.shootCD = (car.carType === 18) ? 42 : 25;
         }
     } else if (closest && minDist < 500) {
         const angleToEnemy = Math.atan2(closest.y - car.y, closest.x - car.x);
@@ -3240,10 +3267,11 @@ function updateServerBotAI(st, car) {
             car.speed = car.maxSpeed * 0.6;
         }
         const diffCheck = Math.abs(car.angle - angleToEnemy) % (Math.PI * 2);
-        if ((diffCheck < 0.4 || diffCheck > Math.PI * 2 - 0.4) && car.shootCD <= 0 && car.ammo > 0 && car.reloadTimer <= 0) {
+        const aiAmmo2 = getServerCarAmmoNeeded(car);
+        if ((diffCheck < 0.4 || diffCheck > Math.PI * 2 - 0.4) && car.shootCD <= 0 && car.ammo >= aiAmmo2 && car.reloadTimer <= 0) {
             serverCarShoot(st, car);
-            car.ammo--;
-            car.shootCD = 25;
+            car.ammo = Math.max(0, car.ammo - aiAmmo2);
+            car.shootCD = (car.carType === 18) ? 42 : 25;
         }
         if (car.abilCD <= 0 && car.silenceTimer <= 0) {
             if ((car.carType === 0 && car.hp < 75 && car.shield <= 0) ||
@@ -3330,6 +3358,13 @@ function createServerBullet(st, car, angOffset, isHeart = false, customDmg = nul
         isTornado: !!opts.isTornado,
         shootSkin: car.shootSkin || null
     });
+}
+
+function getServerCarAmmoNeeded(car) {
+    if (!car) return 1;
+    if (car.carType === 17) return 2;
+    if (car.carType === 18) return ((car.windyBurstStep || 0) % 2 === 1) ? 2 : 1;
+    return 1;
 }
 
 function serverCarShoot(st, car, customOwnerUid = null) {
