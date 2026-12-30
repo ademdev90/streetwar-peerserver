@@ -416,6 +416,9 @@ function syncOnlinePlayerProfile(payload = {}, socketId = '') {
         car: Number.isInteger(payload.car) ? payload.car : (Number.isInteger(prev.car) ? prev.car : 0),
         secAbil: Number.isInteger(payload.secAbil) ? payload.secAbil : (Number.isInteger(prev.secAbil) ? prev.secAbil : 1),
         hasAwakening: payload.hasAwakening !== undefined ? !!payload.hasAwakening : !!prev.hasAwakening,
+        carSkin: Object.prototype.hasOwnProperty.call(payload, 'carSkin') ? (payload.carSkin ? String(payload.carSkin).slice(0, 48) : null) : (prev.carSkin || null),
+        shootSkin: Object.prototype.hasOwnProperty.call(payload, 'shootSkin') ? (payload.shootSkin ? String(payload.shootSkin).slice(0, 48) : null) : (prev.shootSkin || null),
+        killSkin: Object.prototype.hasOwnProperty.call(payload, 'killSkin') ? (payload.killSkin ? String(payload.killSkin).slice(0, 48) : null) : (prev.killSkin || null),
         online: true,
         socketId: socketId || prev.socketId || '',
         lastSeen: Date.now()
@@ -742,9 +745,9 @@ function buildPartyMemberEntry(sock, data = {}) {
         secAbil: Number.isInteger(data.secAbil) ? data.secAbil : (dir && Number.isInteger(dir.secAbil) ? dir.secAbil : 1),
         hasPass: data.hasPass !== undefined ? !!data.hasPass : !!(dir && dir.hasPass),
         hasAwakening: data.hasAwakening !== undefined ? !!data.hasAwakening : !!(dir && dir.hasAwakening),
-        carSkin: data.carSkin ? String(data.carSkin).slice(0, 48) : (dir && dir.carSkin ? dir.carSkin : null),
-        shootSkin: data.shootSkin ? String(data.shootSkin).slice(0, 48) : (dir && dir.shootSkin ? dir.shootSkin : null),
-        killSkin: data.killSkin ? String(data.killSkin).slice(0, 48) : (dir && dir.killSkin ? dir.killSkin : null),
+        carSkin: Object.prototype.hasOwnProperty.call(data, 'carSkin') ? (data.carSkin ? String(data.carSkin).slice(0, 48) : null) : (dir && dir.carSkin ? dir.carSkin : null),
+        shootSkin: Object.prototype.hasOwnProperty.call(data, 'shootSkin') ? (data.shootSkin ? String(data.shootSkin).slice(0, 48) : null) : (dir && dir.shootSkin ? dir.shootSkin : null),
+        killSkin: Object.prototype.hasOwnProperty.call(data, 'killSkin') ? (data.killSkin ? String(data.killSkin).slice(0, 48) : null) : (dir && dir.killSkin ? dir.killSkin : null),
         level: Math.max(1, Math.floor(Number(data.level !== undefined ? data.level : (dir && dir.level)) || 1))
     };
 }
@@ -936,6 +939,52 @@ io.on('connection', (socket) => {
         }
         if (typeof cb === 'function') {
             cb({ ok: !!rec, profile: toPublicProfileDTO(rec), friendState });
+        }
+    });
+
+    // Live skin equip/unequip sync across directory, party, private rooms, and active matches
+    socket.on('updatePlayerSkins', (data = {}) => {
+        const carSkin = data.carSkin ? String(data.carSkin).slice(0, 48) : null;
+        const shootSkin = data.shootSkin ? String(data.shootSkin).slice(0, 48) : null;
+        const killSkin = data.killSkin ? String(data.killSkin).slice(0, 48) : null;
+        const pid = String(socket.playerId || data.playerId || '').trim().toUpperCase();
+        if (pid && onlinePlayerDirectory.has(pid)) {
+            const rec = onlinePlayerDirectory.get(pid);
+            rec.carSkin = carSkin;
+            rec.shootSkin = shootSkin;
+            rec.killSkin = killSkin;
+        }
+        const partyId = socketToPartyId.get(socket.id);
+        if (partyId && partiesStore.has(partyId)) {
+            const party = partiesStore.get(partyId);
+            const member = party.members.find(m => m.socketId === socket.id);
+            if (member) {
+                member.carSkin = carSkin;
+                member.shootSkin = shootSkin;
+                member.killSkin = killSkin;
+                broadcastPartyUpdated(party);
+            }
+        }
+        if (typeof rooms === 'object' && rooms) {
+            for (const room of Object.values(rooms)) {
+                if (!room) continue;
+                if (Array.isArray(room.players)) {
+                    const rp = room.players.find(p => p.socket && p.socket.id === socket.id);
+                    if (rp) {
+                        rp.carSkin = carSkin;
+                        rp.shootSkin = shootSkin;
+                        rp.killSkin = killSkin;
+                    }
+                }
+                if (room.state && Array.isArray(room.state.cars)) {
+                    const rc = room.state.cars.find(c => c.uid === socket.id || (pid && c.playerId === pid));
+                    if (rc) {
+                        rc.carSkin = carSkin;
+                        rc.shootSkin = shootSkin;
+                        rc.killSkin = killSkin;
+                    }
+                }
+            }
         }
     });
 
